@@ -202,6 +202,57 @@ window.__bdgPluginRegister(function activate(api) {
     return arcs;
   }
 
+  // 校验每段实际弧长不超过目标拍长：Pause 只能补“走得比目标快”，
+  // 弧长一旦超过目标就无法回退，采音会晚。段和口径与 buildActions 一致。
+  function checkArcTiming(beats, beatFloor, mainFloor, multAt, diffTable, angleData, twirlFloors, floorTargetArc) {
+    var arcs = computeTileArcs(angleData, twirlFloors);
+    var prefix = new Array(arcs.length);
+    prefix[0] = 0;
+    for (var i = 1; i < arcs.length; i++) prefix[i] = prefix[i - 1] + arcs[i];
+
+    var out = [];
+    for (var j = 0; j < beats.length - 1; j++) {
+      var target = diffTable[j + 1] * multAt(beats[j]);
+      var endFloor =
+        mainFloor && mainFloor[j + 1] != null ? mainFloor[j + 1] : beatFloor[j + 1];
+      var prevMain =
+        j === 0
+          ? 0
+          : mainFloor && mainFloor[j] != null
+            ? mainFloor[j]
+            : beatFloor[j];
+      var actual = prefix[endFloor] - prefix[prevMain];
+      if (actual > target + 1e-6) {
+        out.push(
+          "Twirl 弧长异常 beat " + beats[j + 1] +
+            "（floor " + endFloor + "）：目标 " + round2(target) +
+            " 拍，实际 " + round2(actual) + " 拍，采音可能偏移。",
+        );
+      }
+    }
+    if (floorTargetArc) {
+      // 逐格再查一次：折返块 / 多押后的主砖即使段和没超，单块也可能晚。
+      // 中旋 X/999/原格的目标受近似写法影响，逐格口径不可靠，交给段和检查。
+      for (var a = 1; a < arcs.length; a++) {
+        if (
+          angleData[a] === MIDSPIN ||
+          angleData[a - 1] === MIDSPIN ||
+          (a + 1 < angleData.length && angleData[a + 1] === MIDSPIN)
+        ) {
+          continue;
+        }
+        var tileTarget = floorTargetArc[a] || 0;
+        if (arcs[a] > tileTarget + 1e-6) {
+          out.push(
+            "Twirl 弧长异常 floor " + a + "：目标 " + round2(tileTarget) +
+              " 拍，实际 " + round2(arcs[a]) + " 拍，采音可能偏移。",
+          );
+        }
+      }
+    }
+    return out;
+  }
+
   var bpmKey = api.id + ":bpm";
   var multiKey = api.id + ":multi";
   var twirlKey = api.id + ":twirl";
@@ -210,19 +261,15 @@ window.__bdgPluginRegister(function activate(api) {
   // 核心模型只控制 3 处互相冲突的行为（多押折返方向、dir/effSign 步进、Twirl 来源），
   // 其余新功能都是独立开关，默认值对齐旧版，避免升级后静默改谱。
   var CONFIG_KEY = "config";
-  var CONFIG_VERSION = 4;
+  var CONFIG_VERSION = 5;
 
   function defaultConfig() {
     return {
       configVersion: CONFIG_VERSION,
       coreModel: "legacy", // "legacy"(0.2 行为) | "modern"(0.3 行为)
       speedPlaceOffset: 1,
-      pauseFix1: true,
-      pauseFix2: false,
-      snapNearInt: false,
-      snapTolerance: 0.05,
+      snapTolerance: 0, // 0 = 关闭近整拍吸附
       rapidRuns: false,
-      normalizeAngles: true,
       // 轨道分区排版：只改每格转角的左右符号（|转角| 不变）。
       // 与自动 Twirl 捆绑：排版会改变弧长，必须靠自动 Twirl 把每块拉回目标拍数。
       trackLayout: true,
@@ -235,9 +282,6 @@ window.__bdgPluginRegister(function activate(api) {
       laneGap: 0.5,
       spacingX: 0,
       barBeats: 4,
-      showChecks: true,
-      autoTwirlThreshold: 90,
-      hairpinExclude: 179.5,
     };
   }
 
@@ -258,7 +302,7 @@ window.__bdgPluginRegister(function activate(api) {
     cfg.barBeats =
       cfg.barBeats >= 1 ? Math.floor(cfg.barBeats) : 4;
     cfg.snapTolerance =
-      cfg.snapTolerance >= 0 ? cfg.snapTolerance : 0.05;
+      cfg.snapTolerance >= 0 ? cfg.snapTolerance : 0;
     if (cfg.coreModel !== "modern") cfg.coreModel = "legacy";
     if (cfg.twirlMode !== "manual" && cfg.twirlMode !== "auto" && cfg.twirlMode !== "off") {
       cfg.twirlMode = "manual";
@@ -271,6 +315,17 @@ window.__bdgPluginRegister(function activate(api) {
     }
     cfg.trackLaneGap =
       cfg.trackLaneGap > 0 ? cfg.trackLaneGap : 2.5;
+
+    // v5：近整拍吸附开关并入容差（0 = 关闭）。旧配置里 snapNearInt 为开时
+    // 保留原容差，否则写 0；暂停修复 / 导出检查等固定项不再迁移。
+    if (!raw.configVersion || raw.configVersion < 5) {
+      cfg.snapTolerance =
+        raw.snapNearInt === true
+          ? typeof raw.snapTolerance === "number" && raw.snapTolerance > 0
+            ? raw.snapTolerance
+            : 0.05
+          : 0;
+    }
 
     // 旧配置无版本号：0.3 会写出 snapNearInt / pauseFix2 等新键，据此区分来源。
     // 无法判断时默认 legacy，保证“升级不改谱”。
@@ -433,19 +488,21 @@ window.__bdgPluginRegister(function activate(api) {
     // 每个 beat 主砖的 angleData 下标（中旋时 beatFloor 指向插入块，主砖在其后）
     var mainFloor = [];
     var dpTwirlFloors = [];
-    // 与 angleData 逐格对齐的「有效拍差」：收尾自动 Twirl 用它区分 8 分（0.5）
-    // 与附点四分（1.5）——两者都可能算出 ±90°，只有看时间才能决定短弧还是长弧。
-    var floorDiffEff = [];
+    // 与 angleData 逐格对齐的「本格目标行进拍数」：自动 Twirl 用它判断短弧/长弧。
+    // 多押折返块之后的主砖要扣掉前一块 beat 的折返弧度。
+    var floorTargetArc = [];
+    // 上一主砖之后已插入的折返块所占拍数，从下一主砖的目标里扣除。
+    var pendingInserted = 0;
     // 轨道排版元数据：每个 floor 的所属音轨（多押插入格为 null）与是否允许改转向。
     var floorOwner = [];
     var floorFixed = [];
     var rapidBlocks = [];
     var curRapidBlock = null;
-    function pushTile(angle, owner, fixed, diffEff) {
+    function pushTile(angle, owner, fixed, diffEff, targetArc) {
       angleData.push(angle);
       floorOwner.push(owner || null);
       floorFixed.push(!!fixed);
-      floorDiffEff.push(diffEff);
+      floorTargetArc.push(targetArc == null ? diffEff : targetArc);
     }
     var current = 0;
     var carry = 0;
@@ -603,26 +660,42 @@ window.__bdgPluginRegister(function activate(api) {
         var pairs = presses - 1;
         var sumS = (multiAngle * pairs * (pairs + 1)) / 2;
         if (sumS > 0 && T - sumS >= DP_MIN_TRAVEL) {
+          var intervalTarget = diffEff - pendingInserted;
+          if (intervalTarget < 0) intervalTarget = 0;
           var partial = 0;
           for (var qp = 1; qp <= pairs; qp++) {
             partial += multiAngle * qp;
             var xCurrent = wrap360(current + (T - partial));
             if (qp === 1) beatFloor[j] = angleData.length;
-            pushTile(dir * xCurrent, null, true, multiAngle / 180); // 折返格：短弧（=多押角度）
-            pushTile(MIDSPIN, null, true, multiAngle / 180); // 999：0 拍，与下一格同瞬间
+            pushTile(
+              dir * xCurrent,
+              null,
+              true,
+              multiAngle / 180,
+              (multiAngle * qp) / 180,
+            ); // 折返格：短弧（=多押角度 × 第几对）
+            pushTile(MIDSPIN, null, true, multiAngle / 180, 0); // 999：0 拍，与下一格同瞬间
           }
-          pushTile(dir * current, null, true, (T - sumS) / 180); // 原格：剩余行进角
+          var midMainTarget = intervalTarget - sumS / 180;
+          if (midMainTarget < 0) midMainTarget = 0;
+          pushTile(dir * current, null, true, (T - sumS) / 180, midMainTarget); // 原格：剩余行进角
           mainFloor[j] = angleData.length - 1;
+          pendingInserted = 0;
           panelLog(
             "  (中旋插入) beat=" + beats[j] +
-              " 押数=" + presses + " Σs=" + sumS + " T=" + T,
+              " 押数=" + presses +
+              " Σs=" + sumS +
+              " T=" + T,
           );
           continue;
         }
         panelLog("  (中旋跳过：T=" + T + " 装不下 Σs=" + sumS + ") beat=" + beats[j]);
       }
 
-      pushTile(dir * current, normalOwner, normalFixed, diffEff);
+      var mainTarget = diffEff - pendingInserted;
+      if (mainTarget < 0) mainTarget = 0;
+      pushTile(dir * current, normalOwner, normalFixed, diffEff, mainTarget);
+      pendingInserted = 0;
       beatFloor[j] = angleData.length - 1;
       mainFloor[j] = beatFloor[j];
 
@@ -667,8 +740,9 @@ window.__bdgPluginRegister(function activate(api) {
           if (ldp) dir = -dir;
           for (var ql = 0; ql < blocks; ql++) {
             current = wrap360(current + (180 - state.angle));
-            pushTile(dir * current, null, true, state.angle / 180);
+            pushTile(dir * current, null, true, state.angle / 180, state.angle / 180);
           }
+          pendingInserted = (state.angle * blocks) / 180;
           if (ldp) dpTwirlFloors.push(beatFloor[j] + 1);
           carry = state.angle * blocks;
           panelLog(
@@ -685,8 +759,9 @@ window.__bdgPluginRegister(function activate(api) {
           var s = resolveMultiTurn(curAbs, cfg.multiTurn);
           for (var qm = 0; qm < blocks; qm++) {
             current = wrap360(current + dir * s * (180 - multiAngle));
-            pushTile(dir * current, null, true, multiAngle / 180); // 折返格：短弧（=多押角度）
+            pushTile(dir * current, null, true, multiAngle / 180, multiAngle / 180); // 折返格：短弧（=多押角度）
           }
+          pendingInserted = (multiAngle * blocks) / 180;
           carry = s * multiAngle * blocks;
           stepSign = s;
           panelLog(
@@ -705,7 +780,7 @@ window.__bdgPluginRegister(function activate(api) {
       beatFloor: beatFloor,
       mainFloor: mainFloor,
       dpTwirlFloors: dpTwirlFloors,
-      floorDiffEff: floorDiffEff,
+      floorTargetArc: floorTargetArc,
       floorOwner: floorOwner,
       floorFixed: floorFixed,
       rapidBlocks: rapidBlocks,
@@ -1094,7 +1169,12 @@ window.__bdgPluginRegister(function activate(api) {
   //     长格（行进 > 1 拍，如附点四分 270°）：让两者反号（长弧）。
   //   当前公转方向不满足目标时，就在该格放 Twirl 并翻转方向，状态连续传递。
   //   发卡弯（|Δ|≈180°）不参与（Twirl 会让它反而不翻转）。
-  function computeAutoTwirlArc(angleData, floorDiffEff) {
+  //   短格（diffEff ≤ 1）必须覆盖所有非直线/非发卡转角：排版/闭环镜像会翻
+  //   0.5~1 拍小转角的符号（6 分 60°、附点八分 45° 等），漏掉后弧长会从
+  //   diffEff 变成 2−diffEff；Pause 只能加时间、无法回退，采音必然漂移。
+  //   长格（diffEff > 1）保留原 ≥90° 规则，避免把多押折返后的主砖误判成长弧；
+  //   只对“小转角弧长已经超目标”的情况补一次兜底。
+  function computeAutoTwirlArc(angleData, floorTargetArc) {
     var floors = [];
     var twSign = 1; // 当前公转方向：+1 = 逆时针（+ 转角走短弧）
     for (var ti = 1; ti < angleData.length; ti++) {
@@ -1102,14 +1182,36 @@ window.__bdgPluginRegister(function activate(api) {
       var td = angleData[ti] - angleData[ti - 1];
       var tdn = (((td % 360) + 540) % 360) - 180;
       var atd = Math.abs(tdn);
-      if (atd < 90 - 1e-6 || atd >= 179.5) continue;
-      var de = floorDiffEff[ti] || 0;
+      // 直线 / 发卡：Twirl 不改变弧长，直接跳过
+      if (atd < 1e-6 || atd >= 179.5) continue;
+      var de = floorTargetArc[ti] || 0;
       var ts = tdn > 0 ? 1 : -1;
-      // 目标公转方向：短格同号、长格反号
-      var want = de > 1 + 1e-9 ? -ts : ts;
-      if (want !== twSign) {
+
+      if (de <= 1 + 1e-9) {
+        // 短格：要求短弧，方向不符就补 Twirl（覆盖所有小转角）
+        if (ts !== twSign) {
+          floors.push(ti);
+          twSign = ts;
+        }
+        continue;
+      }
+
+      if (atd >= 90 - 1e-6) {
+        // 长格：保留原规则，要求长弧
+        var want = -ts;
+        if (want !== twSign) {
+          floors.push(ti);
+          twSign = want;
+        }
+        continue;
+      }
+
+      // 长格 + 小转角：当前弧长已经超过目标、翻转后不超时兜底
+      var arcNo = 1 - (twSign * tdn) / 180;
+      var arcYes = 1 + (twSign * tdn) / 180;
+      if (arcNo > de + 1e-9 && arcYes <= de + 1e-9) {
         floors.push(ti);
-        twSign = want;
+        twSign = -twSign;
       }
     }
     return floors;
@@ -1117,7 +1219,7 @@ window.__bdgPluginRegister(function activate(api) {
 
   // Pause 时长按拍计（引擎把 duration 看作等待拍数）。
   //   legacy（0.2）：普通相邻块自占 1 拍，填补 diffEff 需等待 diffEff − 1；
-  //     倍率用终点 BPM；修复#2（默认关）在 dur > 2 时再减 1。
+  //     倍率用终点 BPM；统一应用修复#1。
   //   modern（0.3.5）：本块自身的行进拍数由最终 angleData + Twirl 决定
   //     （直行 1 / 发卡 2 / 带 Twirl 的 90° 1.5 / 折返小块 0.125…），
   //     等待时长 = diffEff − 本段已行进拍数；倍率用起点 beat。
@@ -1139,11 +1241,8 @@ window.__bdgPluginRegister(function activate(api) {
         var diffEff0 = diff * mult0;
         if (diffEff0 > 2) {
           var dur0 = diffEff0 - 1;
-          if (config.pauseFix1) {
-            if (dur0 > 1 && dur0 < 2) dur0 = 2;
-            else if (dur0 > 2 && dur0 < 3) dur0 = 2;
-          }
-          if (config.pauseFix2 && dur0 > 2) dur0 -= 1;
+          if (dur0 > 1 && dur0 < 2) dur0 = 2;
+          else if (dur0 > 2 && dur0 < 3) dur0 = 2;
           actions.push({
             floor: beatFloor[j + 1],
             eventType: "Pause",
@@ -1176,10 +1275,8 @@ window.__bdgPluginRegister(function activate(api) {
       var needPause = diffEff > arcBeats + 1e-9;
       if (!needPause) continue;
       var dur = diffEff - arcBeats;
-      if (config.pauseFix1) {
-        if (dur > 1 && dur < 2) dur = 2;
-        else if (dur > 2 && dur < 3) dur = 2;
-      }
+      if (dur > 1 && dur < 2) dur = 2;
+      else if (dur > 2 && dur < 3) dur = 2;
       actions.push({
         floor: floor,
         eventType: "Pause",
@@ -1629,9 +1726,9 @@ window.__bdgPluginRegister(function activate(api) {
       legacyDoubleTwirl: config.legacyDoubleTwirl,
       multiTurn: config.multiTurn,
       rapidRuns: legacyCore ? false : config.rapidRuns,
-      snapNearInt: legacyCore ? false : config.snapNearInt,
+      snapNearInt: legacyCore ? false : config.snapTolerance > 0,
       snapTolerance: config.snapTolerance,
-      normalizeAngles: legacyCore ? false : config.normalizeAngles,
+      normalizeAngles: !legacyCore,
       trackLayout: legacyCore ? false : config.trackLayout,
       layoutMode: config.layoutMode,
       trackLaneGap: config.trackLaneGap,
@@ -1752,12 +1849,8 @@ window.__bdgPluginRegister(function activate(api) {
     }
     if (autoTwirl) {
       built.autoTwirlFloors = modernCore
-        ? computeAutoTwirlArc(built.angleData, built.floorDiffEff)
-        : computeAutoTwirl(
-            built.angleData,
-            config.autoTwirlThreshold,
-            config.hairpinExclude,
-          );
+        ? computeAutoTwirlArc(built.angleData, built.floorTargetArc)
+        : computeAutoTwirl(built.angleData, 90, 179.5);
     }
 
     // Pause 时长要按“本块真实行进拍数”扣减，因此需要最终 Twirl 落在哪些 floor。
@@ -1838,12 +1931,24 @@ window.__bdgPluginRegister(function activate(api) {
     if (modernCore && trackCfg.trackLayout && config.twirlMode !== "auto") {
       warnings.push("轨道排版与自动 Twirl 捆绑：本次导出已强制使用自动 Twirl");
     }
-    if (config.showChecks) {
+    warnings = warnings.concat(
+      checkBpmRange(baseBpm, bpmPoints, built.beatFloor, idxByBeat),
+    );
+    warnings = warnings.concat(
+      checkSmallAngles(beats, counts, built.beatFloor, multiPlan, multAt, diffTable, modernCore),
+    );
+    if (modernCore) {
       warnings = warnings.concat(
-        checkBpmRange(baseBpm, bpmPoints, built.beatFloor, idxByBeat),
-      );
-      warnings = warnings.concat(
-        checkSmallAngles(beats, counts, built.beatFloor, multiPlan, multAt, diffTable, modernCore),
+        checkArcTiming(
+          beats,
+          built.beatFloor,
+          built.mainFloor,
+          multAt,
+          diffTable,
+          built.angleData,
+          pauseArcsTwirlFloors,
+          built.floorTargetArc,
+        ),
       );
     }
 
@@ -2096,6 +2201,8 @@ window.__bdgPluginRegister(function activate(api) {
       ".adofai-btn.primary{background:var(--adofai-fill-on);border-color:currentColor;",
       "font-weight:600;padding:0 16px}",
       ".adofai-btn:disabled{opacity:.4;cursor:not-allowed;transform:none}",
+      ".adofai-btn-compact{height:22px;padding:0 8px;font-size:11px;",
+      "font-weight:500;margin-left:auto}",
       ".adofai-seg{display:inline-flex;border:1px solid var(--adofai-line-strong);",
       "border-radius:var(--adofai-radius);overflow:hidden;background:var(--adofai-fill)}",
       ".adofai-seg-btn{border:0;background:transparent;color:inherit;font:inherit;",
@@ -2293,53 +2400,41 @@ window.__bdgPluginRegister(function activate(api) {
       }
 
       var modelSeg = null;
-      var presetBtn = null;
       var modeHint = null;
-      var modernNote = null;
       var speedOff = null;
-      var pause1 = null;
-      var pause2 = null;
       var twirlSel = null;
+      var twirlRow = null;
       var legacyTw = null;
-      var snapCb = null;
-      var tolInput = null;
+      var legacyTwRow = null;
+      var snapTol = null;
+      var snapTolRow = null;
       var rapidCb = null;
-      var normCb = null;
+      var rapidRow = null;
       var layoutCb = null;
+      var layoutRow = null;
       var layoutModeSel = null;
+      var layoutModeRow = null;
       var layoutGap = null;
+      var layoutGapRow = null;
       var turnSel = null;
+      var turnRow = null;
       var laneCb = null;
       var laneGap = null;
+      var laneGapRow = null;
       var spacingX = null;
+      var spacingXRow = null;
       var barBeats = null;
-      var checksCb = null;
+      var barBeatsRow = null;
 
-      function applyPreset(which) {
-        config.coreModel = which === "modern" ? "modern" : "legacy";
-        config.pauseFix2 = false;
-        config.snapNearInt = false;
-        config.rapidRuns = false;
-        config.normalizeAngles = which === "modern";
-        config.trackLayout = which === "modern";
-        config.layoutMode = "auto";
-        config.fakeLanes = false;
-        // 旧版用旧双押旋转；新版排版与自动 Twirl 捆绑。
-        config.twirlMode = which === "modern" ? "auto" : "manual";
-        config.multiTurn = "auto";
-        if (which === "modern") config.legacyDoubleTwirl = false;
-        saveConfig();
-        syncAll();
-      }
       function setModel(which) {
         config.coreModel = which === "modern" ? "modern" : "legacy";
         if (config.coreModel === "modern") {
           config.legacyDoubleTwirl = false;
-          // 新版轨道/排版只有配合自动 Twirl 才正常；仅覆盖“手动”默认，用户可再改。
-          if (config.twirlMode === "manual" || config.trackLayout) {
-            config.twirlMode = "auto";
-          }
-        } else if (config.twirlMode === "auto") {
+          // 新版轨道/排版只有配合自动 Twirl 才正常。
+          config.trackLayout = true;
+          config.twirlMode = "auto";
+        } else {
+          config.trackLayout = false;
           config.twirlMode = "manual";
         }
         saveConfig();
@@ -2353,42 +2448,43 @@ window.__bdgPluginRegister(function activate(api) {
         api.ui.notify({ message: "已恢复默认设置", type: "success", durationMs: 2500 });
       }
 
+      function show(node, visible) {
+        if (!node) return;
+        node.style.display = visible ? "" : "none";
+      }
+
       function applyDerived() {
         var legacy = config.coreModel !== "modern";
+        var layoutOn = !legacy && !!config.trackLayout;
         if (modelSeg) modelSeg._sync(config.coreModel);
-        if (presetBtn) {
-          presetBtn.textContent = legacy ? "套用旧版 0.2 预设" : "套用新版 0.3 预设";
-        }
         if (modeHint) {
           modeHint.textContent = legacy
             ? "完全按 0.2 生成轨道：吸附 / 快速跑动 / 发卡后处理 / 排版会被强制忽略，Twirl 使用手动轨道或旧版双押旋转。"
-            : "轨道按 0.3 生成：排版与自动 Twirl 捆绑（排版开启时自动 Twirl 强制生效）；下方“步进与角度”的选项才会生效。";
+            : "轨道按 0.3 生成：排版与自动 Twirl 捆绑（排版开启时自动 Twirl 强制生效）。";
         }
-        if (modernNote) modernNote.style.display = legacy ? "" : "none";
-        setDisabled(legacyTw, !legacy);
-        setDisabled(snapCb, legacy);
-        setDisabled(tolInput, legacy);
-        setDisabled(rapidCb, legacy);
-        setDisabled(normCb, legacy || !!config.trackLayout);
-        setDisabled(layoutCb, legacy);
-        setDisabled(layoutModeSel, legacy || !config.trackLayout);
-        setDisabled(layoutGap, legacy || !config.trackLayout);
-        setDisabled(turnSel, legacy);
-        // 排版与自动 Twirl 捆绑：排版开启时强制 auto，禁止再切回手动/关闭。
-        setDisabled(twirlSel, !legacy && !!config.trackLayout);
+        // 旧版隐藏新版专属项；新版隐藏旧版双押旋转；子项跟随开关显示。
+        show(layoutRow, !legacy);
+        show(twirlRow, legacy || !config.trackLayout);
+        show(legacyTwRow, legacy);
+        show(snapTolRow, !legacy);
+        show(rapidRow, !legacy);
+        show(turnRow, !legacy);
+        show(layoutModeRow, layoutOn);
+        show(layoutGapRow, layoutOn);
+        show(laneGapRow, !!config.fakeLanes);
+        show(spacingXRow, !!config.fakeLanes);
+        show(barBeatsRow, !!config.fakeLanes);
+        // 排版与自动 Twirl 捆绑：排版开启时强制 auto。
+        setDisabled(twirlSel, layoutOn);
       }
 
       function syncAll() {
         if (modelSeg) modelSeg._sync(config.coreModel);
         if (speedOff) speedOff.value = String(config.speedPlaceOffset);
-        if (pause1) pause1.checked = !!config.pauseFix1;
-        if (pause2) pause2.checked = !!config.pauseFix2;
         if (twirlSel) twirlSel.value = config.twirlMode;
         if (legacyTw) legacyTw.checked = !!config.legacyDoubleTwirl;
-        if (snapCb) snapCb.checked = !!config.snapNearInt;
-        if (tolInput) tolInput.value = String(config.snapTolerance);
+        if (snapTol) snapTol.value = String(config.snapTolerance);
         if (rapidCb) rapidCb.checked = !!config.rapidRuns;
-        if (normCb) normCb.checked = !!config.normalizeAngles;
         if (layoutCb) layoutCb.checked = !!config.trackLayout;
         if (layoutModeSel) layoutModeSel.value = config.layoutMode;
         if (layoutGap) layoutGap.value = String(config.trackLaneGap);
@@ -2397,7 +2493,6 @@ window.__bdgPluginRegister(function activate(api) {
         if (laneGap) laneGap.value = String(config.laneGap);
         if (spacingX) spacingX.value = String(config.spacingX);
         if (barBeats) barBeats.value = String(config.barBeats);
-        if (checksCb) checksCb.checked = !!config.showChecks;
         applyDerived();
       }
 
@@ -2430,66 +2525,10 @@ window.__bdgPluginRegister(function activate(api) {
           ),
         );
 
-        var presetRow = el("div");
-        presetRow.className = "adofai-row";
-        var presetWrap = el("div");
-        presetWrap.className = "adofai-labelwrap";
-        var presetLabel = el("label");
-        presetLabel.className = "adofai-label";
-        presetLabel.textContent = "模型预设";
-        presetWrap.appendChild(presetLabel);
-        presetWrap.appendChild(
-          helpButton(
-            "一键套用该模型的默认组合（会关闭吸附/快速跑动/发卡后处理/装饰泳道，不影响你的容差、间距等个性值）。",
-          ),
-        );
-        var presetCtl = el("div");
-        presetCtl.className = "adofai-control";
-        presetBtn = button("套用旧版 0.2 预设", function () {
-          applyPreset(config.coreModel === "modern" ? "modern" : "legacy");
-        });
-        presetCtl.appendChild(presetBtn);
-        presetRow.appendChild(presetWrap);
-        presetRow.appendChild(presetCtl);
-        scroll.appendChild(presetRow);
-
         modeHint = hint("");
         scroll.appendChild(modeHint);
 
-        scroll.appendChild(section("变速 / 暂停"));
-        speedOff = numberInput(config.speedPlaceOffset, 1, null, null, function (v) {
-          config.speedPlaceOffset = v;
-        });
-        scroll.appendChild(
-          row(
-            "变速放置位置偏移",
-            speedOff,
-            "生成的 SetSpeed 事件 floor += 偏移：正数往后挪格，0 不改位置。",
-            "格",
-          ),
-        );
-        pause1 = checkbox(config.pauseFix1, function (v) {
-          config.pauseFix1 = v;
-        });
-        scroll.appendChild(
-          row(
-            "暂停数值修复 #1",
-            pause1,
-            "把 Pause 的 duration 从 (1,2) 向上取整为 2，(2,3) 向下取整为 2。",
-          ),
-        );
-        pause2 = checkbox(config.pauseFix2, function (v) {
-          config.pauseFix2 = v;
-        });
-        scroll.appendChild(
-          row(
-            "暂停数值修复 #2",
-            pause2,
-            "在修复 #1 之后，duration > 2 时再减 1 拍（部分大间隔谱面实测会多停 1 拍）。",
-          ),
-        );
-
-        scroll.appendChild(section("Twirl"));
+        scroll.appendChild(section("轨道与 Twirl"));
         twirlSel = selectInput(
           [
             { value: "manual", label: "手动轨道" },
@@ -2501,76 +2540,112 @@ window.__bdgPluginRegister(function activate(api) {
             config.twirlMode = v;
           },
         );
-        scroll.appendChild(
-          row(
-            "Twirl 来源",
-            twirlSel,
-            "手动：使用旋转轨道；自动：按最终 angleData 生成并忽略手动轨道；关闭：不生成任何 Twirl。",
-          ),
+        twirlRow = row(
+          "Twirl 来源",
+          twirlSel,
+          "手动：使用旋转轨道；自动：按最终 angleData 生成并忽略手动轨道；关闭：不生成任何 Twirl。",
         );
-        legacyTw = checkbox(config.legacyDoubleTwirl, function (v) {
-          config.legacyDoubleTwirl = v;
-        });
-        scroll.appendChild(
-          row(
-            "旧版双押旋转",
-            legacyTw,
-            "仅旧版模型生效：多押且押数=2 时，在插入格生成 Twirl 并翻转 dir（等价 0.2 的 doublePressTwirl）。",
-          ),
-        );
+        scroll.appendChild(twirlRow);
 
-        scroll.appendChild(section("步进与角度", "仅新版模型"));
-        modernNote = hint("旧版模型会强制忽略本节选项（即使已勾选）。", "adofai-note");
-        scroll.appendChild(modernNote);
-        snapCb = checkbox(config.snapNearInt, function (v) {
-          config.snapNearInt = v;
-        });
-        scroll.appendChild(
-          row(
-            "近整拍吸附",
-            snapCb,
-            "拍差距离整数 ≤ 容差时按整拍计算；角度、Pause、导出检查共用同一份吸附结果。",
-          ),
-        );
-        tolInput = numberInput(config.snapTolerance, 0.01, 0, null, function (v) {
-          config.snapTolerance = v;
-        });
-        scroll.appendChild(
-          row("吸附容差", tolInput, "拍差与整数拍的允许偏差，默认 0.05 拍。", "拍"),
-        );
-        rapidCb = checkbox(config.rapidRuns, function (v) {
-          config.rapidRuns = v;
-        });
-        scroll.appendChild(
-          row(
-            "快速跑动形态",
-            rapidCb,
-            "连续细分拍按 8 分三角、6 分三角、16/32 分之字、12/24 分同号处理。",
-          ),
-        );
-        normCb = checkbox(config.normalizeAngles, function (v) {
-          config.normalizeAngles = v;
-        });
-        scroll.appendChild(
-          row(
-            "发卡弯同号 / 闭环朝上",
-            normCb,
-            "实验性后处理，会整体改写 angleData：发卡弯强制同号，闭合且整体朝下的段落镜像朝上。开启轨道排版时由排版统一处理，本项自动失效。",
-          ),
-        );
         layoutCb = checkbox(config.trackLayout, function (v) {
           config.trackLayout = v;
           // 排版翻转转角符号会改变弧长，必须配自动 Twirl 才能保持节拍。
           if (v) config.twirlMode = "auto";
           syncAll();
         });
+        layoutRow = row(
+          "轨道分区排版",
+          layoutCb,
+          "只改每格转角的左右符号（|转角| 不变）：先跑闭环镜像，镜像后仍很密才按主轴展开、按音轨避开坐标。与自动 Twirl 捆绑，开启时强制自动 Twirl。",
+        );
+        scroll.appendChild(layoutRow);
+
+        scroll.appendChild(section("装饰泳道"));
+        laneCb = checkbox(config.fakeLanes, function (v) {
+          config.fakeLanes = v;
+          applyDerived();
+        });
         scroll.appendChild(
           row(
-            "轨道分区排版",
-            layoutCb,
-            "只改每格转角的左右符号（|转角| 不变）：先跑闭环镜像，镜像后仍很密才按主轴展开、按音轨避开坐标。与自动 Twirl 捆绑，开启时强制自动 Twirl。",
+            "生成装饰泳道",
+            laneCb,
+            "按轨道颜色生成菱形/行星装饰、小节线与红色播放头，并在关卡同目录写入 bdg_lane_*.png。",
           ),
         );
+        laneGap = numberInput(config.laneGap, 0.1, 0.2, null, function (v) {
+          config.laneGap = v > 0 ? v : 0.5;
+        });
+        laneGapRow = row("泳道间距", laneGap, "装饰泳道之间的间距。", "格");
+        scroll.appendChild(laneGapRow);
+        spacingX = numberInput(config.spacingX, 0.05, 0, null, function (v) {
+          config.spacingX = v >= 0 ? v : 0;
+        });
+        spacingXRow = row(
+          "四分音符间隔",
+          spacingX,
+          "装饰物沿轨道的间隔；0 表示自动。",
+          "格",
+        );
+        scroll.appendChild(spacingXRow);
+        barBeats = numberInput(config.barBeats, 1, 1, null, function (v) {
+          config.barBeats = v >= 1 ? Math.floor(v) : 4;
+        });
+        barBeatsRow = row(
+          "小节拍数",
+          barBeats,
+          "小节线与小节编号按此拍数对齐。",
+          "拍",
+        );
+        scroll.appendChild(barBeatsRow);
+
+        // 高级：默认收起，保留少数可调参数。
+        var advanced = section("高级", "可调参数");
+        var advancedTitle = advanced.querySelector(".adofai-section-title");
+        var advancedBody = el("div");
+        advancedBody.style.display = "none";
+        var advancedToggle = button("展开", function () {
+          var open = advancedBody.style.display === "none";
+          advancedBody.style.display = open ? "" : "none";
+          advancedToggle.textContent = open ? "收起" : "展开";
+        });
+        advancedToggle.className = "adofai-btn adofai-btn-compact";
+        if (advancedTitle) advancedTitle.appendChild(advancedToggle);
+        advanced.appendChild(advancedBody);
+        scroll.appendChild(advanced);
+
+        speedOff = numberInput(config.speedPlaceOffset, 1, null, null, function (v) {
+          config.speedPlaceOffset = v;
+        });
+        advancedBody.appendChild(
+          row(
+            "变速放置位置偏移",
+            speedOff,
+            "生成的 SetSpeed 事件 floor += 偏移：正数往后挪格，0 不改位置。",
+            "格",
+          ),
+        );
+
+        snapTol = numberInput(config.snapTolerance, 0.01, 0, null, function (v) {
+          config.snapTolerance = v > 0 ? v : 0;
+        });
+        snapTolRow = row(
+          "近整拍吸附容差",
+          snapTol,
+          "拍差距离整数 ≤ 容差时按整拍计算；0 表示关闭。角度、Pause、导出检查共用同一份吸附结果。",
+          "拍",
+        );
+        advancedBody.appendChild(snapTolRow);
+
+        rapidCb = checkbox(config.rapidRuns, function (v) {
+          config.rapidRuns = v;
+        });
+        rapidRow = row(
+          "快速跑动形态",
+          rapidCb,
+          "连续细分拍按 8 分三角、6 分三角、16/32 分之字、12/24 分同号处理。",
+        );
+        advancedBody.appendChild(rapidRow);
+
         layoutModeSel = selectInput(
           [
             { value: "auto", label: "自动（按密度/主轴）" },
@@ -2583,19 +2658,24 @@ window.__bdgPluginRegister(function activate(api) {
             config.layoutMode = v;
           },
         );
-        scroll.appendChild(
-          row(
-            "排版方向",
-            layoutModeSel,
-            "自动：密度 < 0.5 的谱保留原排版，否则按主轴向右/向上展开；自然：只做闭环镜像，不展开。",
-          ),
+        layoutModeRow = row(
+          "排版方向",
+          layoutModeSel,
+          "自动：密度 < 0.5 的谱保留原排版，否则按主轴向右/向上展开；自然：只做闭环镜像，不展开。",
         );
+        advancedBody.appendChild(layoutModeRow);
+
         layoutGap = numberInput(config.trackLaneGap, 0.1, 0.1, 8, function (v) {
           config.trackLaneGap = v > 0 ? v : 2.5;
         });
-        scroll.appendChild(
-          row("排版轨道间距", layoutGap, "多条音轨之间保持的横向/纵向间距。", "格"),
+        layoutGapRow = row(
+          "排版轨道间距",
+          layoutGap,
+          "多条音轨之间保持的横向/纵向间距。",
+          "格",
         );
+        advancedBody.appendChild(layoutGapRow);
+
         turnSel = selectInput(
           [
             { value: "auto", label: "自动（内圈）" },
@@ -2607,49 +2687,18 @@ window.__bdgPluginRegister(function activate(api) {
             config.multiTurn = v;
           },
         );
-        scroll.appendChild(
-          row("多押折返方向", turnSel, "多押插入块的折返方向；自动与 0.3 默认一致。"),
-        );
+        turnRow = row("多押折返方向", turnSel, "多押插入块的折返方向；自动与 0.3 默认一致。");
+        advancedBody.appendChild(turnRow);
 
-        scroll.appendChild(section("装饰泳道"));
-        laneCb = checkbox(config.fakeLanes, function (v) {
-          config.fakeLanes = v;
+        legacyTw = checkbox(config.legacyDoubleTwirl, function (v) {
+          config.legacyDoubleTwirl = v;
         });
-        scroll.appendChild(
-          row(
-            "生成装饰泳道",
-            laneCb,
-            "按轨道颜色生成菱形/行星装饰、小节线与红色播放头，并在关卡同目录写入 bdg_lane_*.png。",
-          ),
+        legacyTwRow = row(
+          "旧版双押旋转",
+          legacyTw,
+          "仅旧版模型生效：多押且押数=2 时，在插入格生成 Twirl 并翻转 dir（等价 0.2 的 doublePressTwirl）。",
         );
-        laneGap = numberInput(config.laneGap, 0.1, 0.2, null, function (v) {
-          config.laneGap = v > 0 ? v : 0.5;
-        });
-        scroll.appendChild(row("泳道间距", laneGap, "装饰泳道之间的间距。", "格"));
-        spacingX = numberInput(config.spacingX, 0.05, 0, null, function (v) {
-          config.spacingX = v >= 0 ? v : 0;
-        });
-        scroll.appendChild(
-          row("四分音符间隔", spacingX, "装饰物沿轨道的间隔；0 表示自动。", "格"),
-        );
-        barBeats = numberInput(config.barBeats, 1, 1, null, function (v) {
-          config.barBeats = v >= 1 ? Math.floor(v) : 4;
-        });
-        scroll.appendChild(
-          row("小节拍数", barBeats, "小节线与小节编号按此拍数对齐。", "拍"),
-        );
-
-        scroll.appendChild(section("导出检查"));
-        checksCb = checkbox(config.showChecks, function (v) {
-          config.showChecks = v;
-        });
-        scroll.appendChild(
-          row(
-            "导出前检查",
-            checksCb,
-            "命中变速区间/多押夹角时弹窗提醒，仅提醒、不阻拦导出。",
-          ),
-        );
+        advancedBody.appendChild(legacyTwRow);
 
         // 把每个分节标题之后的行收进同一个卡片，形成分组。
         var blocks = Array.prototype.slice.call(scroll.children);
@@ -2705,24 +2754,7 @@ window.__bdgPluginRegister(function activate(api) {
       followBox.checked = true;
       followLabel.appendChild(followBox);
       followLabel.appendChild(document.createTextNode("跟随播放"));
-      var barInput = document.createElement("input");
-      barInput.type = "number";
-      barInput.min = "1";
-      barInput.step = "1";
-      barInput.value = String(config.barBeats);
-      barInput.style.width = "52px";
-      barInput.addEventListener("change", function () {
-        var v = parseInt(barInput.value, 10);
-        config.barBeats = isNaN(v) || v < 1 ? 4 : v;
-        barInput.value = String(config.barBeats);
-        saveConfig();
-      });
-      var barLabel = document.createElement("label");
-      barLabel.style.cssText = "display:flex;align-items:center;gap:4px";
-      barLabel.appendChild(document.createTextNode("每小节拍数"));
-      barLabel.appendChild(barInput);
       bar.appendChild(followLabel);
-      bar.appendChild(barLabel);
 
       function mkBtn(txt) {
         var bt = document.createElement("button");
@@ -2798,7 +2830,7 @@ window.__bdgPluginRegister(function activate(api) {
           if (!(m.trackId in laneOf)) continue;
           pts.push({ lane: laneOf[m.trackId], ms: api.project.timeOfBeat(m.beat) });
         }
-        var bpb = Math.max(1, Math.floor(Number(barInput.value) || 4));
+        var bpb = Math.max(1, Math.floor(Number(config.barBeats) || 4));
         var endMs = api.player.durationMs() || 0;
         if (pts.length) {
           var last = pts[pts.length - 1].ms;
