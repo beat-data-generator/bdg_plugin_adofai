@@ -1,6 +1,6 @@
 {
   "id": "dev.bdg.adofai-export",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "apiVersion": 2,
   "name": {
     "zh": "ADOFAI 导出",
