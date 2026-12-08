@@ -7,7 +7,7 @@
     "en": "ADOFAI Export"
   },
   "description": {
-    "zh": "把踩点工程导出为 A Dance of Fire and Ice (.adofai) 关卡：双押/多押、快速跑动、发卡处理、Pause 弧长补偿、近整拍吸附、轨道分区排版，支持旧版(0.2)/新版(0.3.5)两种核心模型，新版含 2.5° 低速封顶、音频复制，并可生成装饰泳道与多轨预览。",
+    "zh": "把踩点工程导出为 A Dance of Fire and Ice (.adofai) 关卡：双押/多押、快速跑动、发卡处理、Pause 弧长补偿、近整拍吸附，支持旧版(0.2)/新版(0.3.5)两种核心模型；新版可选轨道分区排版或防重叠 DP、弧长归正、2.5° 低速封顶与音频复制，并可生成装饰泳道与多轨预览。",
     "en": "Export the project as a Dance of Fire and Ice (.adofai) level with double/multi press, rapid runs, hairpins, arc-based pause compensation, beat snapping and track-aware layout. Dual core models (legacy 0.2 / modern 0.3.5 with low-speed 2.5° cap and audio copy), decoration lanes and multi-track preview."
   },
   "main": "main.js",
