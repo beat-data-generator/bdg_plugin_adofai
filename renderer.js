@@ -266,20 +266,20 @@ window.__bdgPluginRegister(function activate(api) {
   function defaultConfig() {
     return {
       configVersion: CONFIG_VERSION,
-      coreModel: "legacy", // "legacy"(0.2 行为) | "modern"(0.3 行为)
+      coreModel: "modern", // "legacy"(0.2 行为) | "modern"(0.3 行为)
       speedPlaceOffset: 1,
-      snapTolerance: 0, // 0 = 关闭近整拍吸附
+      snapTolerance: 0.05, // 0 = 关闭近整拍吸附
       rapidRuns: false,
       // 排版引擎（只改每格转角的左右符号，|转角| 不变）：
       //   track = 0.4.3 轨道分区排版（密度门控 + 按音轨展开）
-      //   dp    = 防重叠 DP（束搜索，全局择优；新版默认）
+      //   dp    = 防重叠 DP（束搜索，全局择优）
       //   off   = 不展开，只做发卡同号 / 闭环镜像
       // 与自动 Twirl 捆绑：排版会改变弧长，必须靠自动 Twirl 把每块拉回目标拍数。
-      layoutEngine: "dp", // "track" | "dp" | "off"
+      layoutEngine: "timed", // "timed" | "track" | "dp" | "off"
       arcNormalize: false, // 弧长归正（水平尾段），默认关以保证升级不改谱
       layoutMode: "auto", // "auto" | "right" | "up" | "natural"
       trackLaneGap: 2.5,
-      twirlMode: "manual", // "manual" | "auto" | "off"
+      twirlMode: "auto", // "manual" | "auto" | "off"
       legacyDoubleTwirl: false, // 仅 legacy 生效，等价 0.2 的“双押旋转”
       multiTurn: "auto", // "auto" | "inner" | "outer"（modern）
       fakeLanes: false,
@@ -325,7 +325,7 @@ window.__bdgPluginRegister(function activate(api) {
     if (
       !raw.configVersion ||
       raw.configVersion < 6 ||
-      ["track", "dp", "off"].indexOf(cfg.layoutEngine) < 0
+      ["track", "dp", "timed", "off"].indexOf(cfg.layoutEngine) < 0
     ) {
       cfg.layoutEngine =
         raw.layoutDP === true
@@ -362,7 +362,10 @@ window.__bdgPluginRegister(function activate(api) {
       var doublePressTwirl = raw.doublePressTwirl === true;
       cfg.coreModel = looksModern ? "modern" : "legacy";
       // 0.4.3 排版分支的旧配置：trackLayout 默认开，且排版必须配自动 Twirl。
-      if ("layoutMode" in raw) cfg.layoutMode = raw.layoutMode || "auto";
+      if (raw.layoutMode === "human" && raw.trackLayout) {
+        cfg.layoutEngine = "timed";
+        cfg.snapTolerance = 0.05;
+      } else if ("layoutMode" in raw) cfg.layoutMode = raw.layoutMode || "auto";
       if (typeof raw.trackLaneGap === "number" && raw.trackLaneGap > 0) {
         cfg.trackLaneGap = raw.trackLaneGap;
       }
@@ -413,7 +416,7 @@ window.__bdgPluginRegister(function activate(api) {
     for (var i = 0; i < s.markers.length; i++) {
       var m = s.markers[i];
       var track = findTrack(s, m.trackId);
-      if (isBpmTrack(track) || isMultiTrack(track)) continue;
+      if (isBpmTrack(track) || isMultiTrack(track) || (opts.layoutEngine === "timed" && isTwirlTrack(track))) continue;
       var beat = readBeat(s, m.beat, opts);
       if (beat in counts) counts[beat]++;
       else counts[beat] = 1;
@@ -698,12 +701,13 @@ window.__bdgPluginRegister(function activate(api) {
               null,
               true,
               multiAngle / 180,
-              (multiAngle * qp) / 180,
+              (multiAngle * (cfg.layoutEngine === "timed" ? qp - 1 : qp)) / 180,
             ); // 折返格：短弧（=多押角度 × 第几对）
             pushTile(MIDSPIN, null, true, multiAngle / 180, 0); // 999：0 拍，与下一格同瞬间
           }
           var midMainTarget = intervalTarget - sumS / 180;
           if (midMainTarget < 0) midMainTarget = 0;
+          if (cfg.layoutEngine === "timed") midMainTarget = pairs * multiAngle / 180;
           pushTile(dir * current, null, true, (T - sumS) / 180, midMainTarget); // 原格：剩余行进角
           mainFloor[j] = angleData.length - 1;
           pendingInserted = 0;
@@ -2117,6 +2121,101 @@ window.__bdgPluginRegister(function activate(api) {
     return encodePng(size, size, rgba);
   }
 
+  // Angle i leaves game floor i. Main hit j arrives on floor beatFloor[j] + 1.
+  function buildTimedLayout(built, beats, settings, speeds, manualTwirls, targetTime) {
+    var shape = built.angleData;
+    var count = shape.length;
+    var actions = speeds.concat(manualTwirls);
+    if (!count) return { angles: [], actions: actions };
+    var bpm = settings.bpm;
+    var msPerBeat = [];
+    var speedByFloor = {};
+    speeds.forEach(function (event) {
+      (speedByFloor[event.floor] || (speedByFloor[event.floor] = [])).push(event);
+    });
+    var forced = {};
+    manualTwirls.forEach(function (event) { forced[event.floor] = !forced[event.floor]; });
+    for (var i = 0; i < count; i++) {
+      (speedByFloor[i] || []).forEach(function (e) {
+        bpm = e.speedType === 'Bpm' ? e.beatsPerMinute : bpm * e.bpmMultiplier;
+      });
+      msPerBeat[i] = 60000 / bpm;
+    }
+    var arcs = new Array(count);
+    var inserted = new Array(count).fill(true);
+    built.beatFloor.forEach(function (floor) { inserted[floor] = false; });
+    // Extra presses following a main hit borrow time from the next interval.
+    for (var f = 1; f < count; f++) {
+      if (!inserted[f]) continue;
+      arcs[f] = shape[f] === MIDSPIN ? 0 : built.floorTargetArc[f];
+    }
+    for (var j = 1; j < beats.length; j++) {
+      var start = built.beatFloor[j - 1], end = built.beatFloor[j];
+      var budget = targetTime(beats[j]) - targetTime(beats[j - 1]);
+      var extra = 0;
+      for (var k = start + 1; k < end; k++) extra += arcs[k] * msPerBeat[k];
+      // Leave a playable main arc even when the chosen ornament exceeds the interval.
+      if (extra > 0 && extra > budget - msPerBeat[end] / 180) {
+        var scale = Math.max(0.01 * budget, budget - msPerBeat[end] / 180) / extra;
+        for (var k = start + 1; k < end; k++) arcs[k] *= scale;
+        extra *= scale;
+      }
+      var travel = (budget - extra) / msPerBeat[end];
+      var wait = travel > 2 + 1e-8 ? Math.ceil(travel - 2 - 1e-8) : 0;
+      arcs[end] = travel - wait;
+      if (wait) actions.push({floor:end, eventType:'Pause', duration:wait, countdownTicks:0, angleCorrectionDir:'Backward'});
+    }
+    function wrap(a) { return ((a % 360) + 360) % 360; }
+    var beam = [{angle:0, heading:0, cw:true, score:0, x:1, y:0, parent:null}];
+    for (var f = 1; f < count; f++) {
+      var next = [];
+      var mid = shape[f] === MIDSPIN;
+      for (var st of beam) {
+        for (var flip of [false,true]) {
+          if (forced[f] && !flip) continue;
+          if (!forced[f] && flip && (mid || Math.abs(arcs[f] - 1) < 1e-9 || Math.abs(arcs[f] - 2) < 1e-9)) continue;
+          var cw = flip ? !st.cw : st.cw;
+          var entry = st.heading + 180;
+          var heading = wrap(mid ? entry : entry + (cw ? -1 : 1) * arcs[f] * 180);
+          var rad = heading * Math.PI / 180;
+          var dx = Math.cos(rad), dy = Math.sin(rad);
+          var x = st.x + dx, y = st.y + dy;
+          // 手排示例反复使用横向主砖接折返，再由竖直砖衔接下一组。
+          // 仅对等时路线评分：折返可以离轴，下一拍优先回到水平或竖直。
+          var axisDistance = Math.min(Math.abs(dx), Math.abs(dy));
+          var edgeCost = Math.max(0, Math.abs(x - 1) - 2.5);
+          var score = st.score + dy * (inserted[f] ? 1.5 : 1.2)
+            - (inserted[f] ? 0 : 5 * axisDistance)
+            - (inserted[f + 1] && !inserted[f] ? 1.8 * Math.abs(dy) : 0)
+            - 0.6 * edgeCost - (flip ? 1.35 : 0);
+          if (!inserted[f] && !mid) {
+            var past = st.parent;
+            for (var age = 0; past && age < 12; age++, past = past.parent) {
+              if ((past.x-x)*(past.x-x)+(past.y-y)*(past.y-y)<0.25) score -= 2;
+            }
+          }
+          next.push({angle:mid ? MIDSPIN : heading, heading:heading, cw:cw, x:x, y:y, score:score, parent:st, flip:flip});
+        }
+      }
+      next.sort(function (a,b) { return b.score-a.score; });
+      var seen = new Set();
+      beam = [];
+      for (var node of next) {
+        var key = [Math.round(node.heading*10000),node.cw,Math.round(node.x*2),Math.round(node.y*2)].join('/');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        beam.push(node);
+        if (beam.length === 64) break;
+      }
+    }
+    var angles = new Array(count), node = beam[0];
+    for (var f = count - 1; f >= 0; f--, node = node.parent) {
+      angles[f] = node.angle;
+      if (node.flip && !forced[f]) actions.push({floor:f,eventType:'Twirl'});
+    }
+    return {angles:angles, actions:actions};
+  }
+
   function buildLevel() {
     var s = api.project.snapshot();
     var baseBpm = s.baseBpm;
@@ -2183,7 +2282,9 @@ window.__bdgPluginRegister(function activate(api) {
       for (var q = 0; q < bpmPoints.length; q++) {
         var p = bpmPoints[q];
         var isAbs = p.type === "bpm";
-        bpm = isAbs ? p.value : bpm * p.value;
+        // Projects authored for the local timed layout store base-relative multipliers.
+        var multiplierBase = trackCfg.layoutEngine === "timed" ? baseBpm : bpm;
+        bpm = isAbs ? p.value : multiplierBase * p.value;
         resolvedBpm.push({ beat: p.beat, bpm: bpm, abs: isAbs, value: p.value });
       }
     })();
@@ -2269,195 +2370,206 @@ window.__bdgPluginRegister(function activate(api) {
       null,
       dpEngine,
     );
-    // 排版与镜像：
-    //   track = 0.4.3 分区排版（内含发卡同号 + 闭环镜像）
-    //   off   = 只做发卡同号 + 闭环镜像
-    //   dp    = 以普通 modern 轨道为基准，DP 之后再择优（见下）
-    if (trackCfg.layoutEngine === "track") {
-      applyTrackLayout(built, trackCfg);
-    } else if (trackCfg.layoutEngine === "off" && trackCfg.normalizeAngles) {
-      normalizeAngles(built.angleData);
-    }
-    if (autoTwirl) {
-      built.autoTwirlFloors = modernCore
-        ? computeAutoTwirlArc(built.angleData, built.floorTargetArc)
-        : computeAutoTwirl(built.angleData, 90, 179.5);
-    }
+    var timedEngine = trackCfg.layoutEngine === "timed";
+    var actions, pauseArcsTwirlFloors;
+    if (timedEngine) {
+      var speeds = buildSetSpeed(beats, built.beatFloor, resolvedBpm, baseBpm, settings, modernCore);
+      var manual = buildTwirl(beats, built.beatFloor, twirlSet);
+      if (beats.length) settings.offset = Math.round(api.project.timeOfBeat(beats[0]));
+      var timed = buildTimedLayout(built, beats, settings, speeds, manual, api.project.timeOfBeat);
+      built.angleData = timed.angles;
+      actions = timed.actions;
+    } else {
+      // 排版与镜像：
+      //   track = 0.4.3 分区排版（内含发卡同号 + 闭环镜像）
+      //   off   = 只做发卡同号 + 闭环镜像
+      //   dp    = 以普通 modern 轨道为基准，DP 之后再择优（见下）
+      if (trackCfg.layoutEngine === "track") {
+        applyTrackLayout(built, trackCfg);
+      } else if (trackCfg.layoutEngine === "off" && trackCfg.normalizeAngles) {
+        normalizeAngles(built.angleData);
+      }
+      if (autoTwirl) {
+        built.autoTwirlFloors = modernCore
+          ? computeAutoTwirlArc(built.angleData, built.floorTargetArc)
+          : computeAutoTwirl(built.angleData, 90, 179.5);
+      }
 
-    // ── 防重叠排版（DP）────────────────────────────────────────────
-    // 只重选每拍步进符号与 Twirl 落点，硬约束是默认导出的逐砖弧长（Pause 不变）。
-    // 与快速跑动 / 外圈多押互斥；不改善长程重叠时回退默认排版。
-    var dpApplied = false;
-    if (dpEngine) {
-      var dpEligible =
-        autoTwirl && !trackCfg.rapidRuns && config.multiTurn !== "outer";
-      if (dpEligible) {
-        var dpBaseArcs = computeTileArcs(built.angleData, built.autoTwirlFloors);
-        var dpTargetDeg = new Array(dpBaseArcs.length);
-        for (var dti = 0; dti < dpBaseArcs.length; dti++) {
-          dpTargetDeg[dti] = dpBaseArcs[dti] * 180;
-        }
-        var dpPlan = planDpLayout(
-          beats,
-          counts,
-          multiPlan,
-          multAt,
-          diffTable,
-          null,
-          dpTargetDeg,
-        );
-        if (dpPlan) {
-          var dpBuilt = buildAngleData(
+      // ── 防重叠排版（DP）────────────────────────────────────────────
+      // 只重选每拍步进符号与 Twirl 落点，硬约束是默认导出的逐砖弧长（Pause 不变）。
+      // 与快速跑动 / 外圈多押互斥；不改善长程重叠时回退默认排版。
+      var dpApplied = false;
+      if (dpEngine) {
+        var dpEligible =
+          autoTwirl && !trackCfg.rapidRuns && config.multiTurn !== "outer";
+        if (dpEligible) {
+          var dpBaseArcs = computeTileArcs(built.angleData, built.autoTwirlFloors);
+          var dpTargetDeg = new Array(dpBaseArcs.length);
+          for (var dti = 0; dti < dpBaseArcs.length; dti++) {
+            dpTargetDeg[dti] = dpBaseArcs[dti] * 180;
+          }
+          var dpPlan = planDpLayout(
             beats,
             counts,
             multiPlan,
             multAt,
-            null,
             diffTable,
-            trackCfg,
-            dpPlan.signs,
-            true,
+            null,
+            dpTargetDeg,
           );
-          var dpOk = dpBuilt.angleData.length === dpPlan.tiles;
-          if (dpOk) {
-            // 自校验：最终 angleData + Twirl 落点必须逐块还原默认排版的弧长。
-            var dpArcs = computeTileArcs(dpBuilt.angleData, dpPlan.twirls);
-            for (var da = 1; da < dpBaseArcs.length; da++) {
-              if (Math.abs(dpArcs[da] - dpBaseArcs[da]) > 1e-6) {
-                dpOk = false;
-                break;
+          if (dpPlan) {
+            var dpBuilt = buildAngleData(
+              beats,
+              counts,
+              multiPlan,
+              multAt,
+              null,
+              diffTable,
+              trackCfg,
+              dpPlan.signs,
+              true,
+            );
+            var dpOk = dpBuilt.angleData.length === dpPlan.tiles;
+            if (dpOk) {
+              // 自校验：最终 angleData + Twirl 落点必须逐块还原默认排版的弧长。
+              var dpArcs = computeTileArcs(dpBuilt.angleData, dpPlan.twirls);
+              for (var da = 1; da < dpBaseArcs.length; da++) {
+                if (Math.abs(dpArcs[da] - dpBaseArcs[da]) > 1e-6) {
+                  dpOk = false;
+                  break;
+                }
               }
             }
-          }
-          if (dpOk) {
-            // DP 代价只是形状代理，再用最终轨迹的实际长程重叠择优。
-            var dpScore = dpOverlapScore(dpBuilt.angleData);
-            var baseScore = dpOverlapScore(built.angleData);
-            if (dpScore.score <= baseScore.score) {
-              // 采纳 DP：重建一次并留下逐砖日志（探针与择优用的都是静默构建）。
-              built = buildAngleData(
-                beats,
-                counts,
-                multiPlan,
-                multAt,
-                null,
-                diffTable,
-                trackCfg,
-                dpPlan.signs,
-              );
-              built.autoTwirlFloors = dpPlan.twirls;
-              dpApplied = true;
-              panelLog(
-                "排版(DP): 代价=" + dpPlan.cost.toFixed(1) +
-                  " Twirl=" + dpPlan.twirls.length +
-                  " 砖=" + dpPlan.tiles +
-                  " 长程重叠=" + baseScore.score.toFixed(0) +
-                  "->" + dpScore.score.toFixed(0) +
-                  " 弧长校验=通过",
-              );
+            if (dpOk) {
+              // DP 代价只是形状代理，再用最终轨迹的实际长程重叠择优。
+              var dpScore = dpOverlapScore(dpBuilt.angleData);
+              var baseScore = dpOverlapScore(built.angleData);
+              if (dpScore.score <= baseScore.score) {
+                // 采纳 DP：重建一次并留下逐砖日志（探针与择优用的都是静默构建）。
+                built = buildAngleData(
+                  beats,
+                  counts,
+                  multiPlan,
+                  multAt,
+                  null,
+                  diffTable,
+                  trackCfg,
+                  dpPlan.signs,
+                );
+                built.autoTwirlFloors = dpPlan.twirls;
+                dpApplied = true;
+                panelLog(
+                  "排版(DP): 代价=" + dpPlan.cost.toFixed(1) +
+                    " Twirl=" + dpPlan.twirls.length +
+                    " 砖=" + dpPlan.tiles +
+                    " 长程重叠=" + baseScore.score.toFixed(0) +
+                    "->" + dpScore.score.toFixed(0) +
+                    " 弧长校验=通过",
+                );
+              } else {
+                panelLog(
+                  "排版(DP): 长程重叠未改善（" +
+                    baseScore.score.toFixed(0) + "->" + dpScore.score.toFixed(0) +
+                    "），回退默认排版",
+                );
+              }
             } else {
-              panelLog(
-                "排版(DP): 长程重叠未改善（" +
-                  baseScore.score.toFixed(0) + "->" + dpScore.score.toFixed(0) +
-                  "），回退默认排版",
-              );
+              panelLog("排版(DP): 自校验失败（砖数或弧长不一致），保留默认排版");
             }
-          } else {
-            panelLog("排版(DP): 自校验失败（砖数或弧长不一致），保留默认排版");
+          }
+        } else {
+          panelLog("排版(DP): 与快速跑动 / 外圈多押互斥，已回退默认排版");
+        }
+        if (!dpApplied) {
+          // 探针没有留下日志：按默认排版重建一次，保证逐砖日志恰好一套。
+          built = buildAngleData(
+            beats,
+            counts,
+            multiPlan,
+            multAt,
+            autoTwirl ? null : twirlSet,
+            diffTable,
+            trackCfg,
+          );
+          if (autoTwirl) {
+            built.autoTwirlFloors = modernCore
+              ? computeAutoTwirlArc(built.angleData, built.floorTargetArc)
+              : computeAutoTwirl(built.angleData, 90, 179.5);
           }
         }
-      } else {
-        panelLog("排版(DP): 与快速跑动 / 外圈多押互斥，已回退默认排版");
       }
-      if (!dpApplied) {
-        // 探针没有留下日志：按默认排版重建一次，保证逐砖日志恰好一套。
-        built = buildAngleData(
-          beats,
-          counts,
-          multiPlan,
-          multAt,
-          autoTwirl ? null : twirlSet,
-          diffTable,
-          trackCfg,
-        );
+
+      // Pause 时长要按“本块真实行进拍数”扣减，因此需要最终 Twirl 落在哪些 floor。
+      // 自动模式直接复用 built.autoTwirlFloors；手动模式与 buildTwirl 的落点一致（beat + 1）。
+      pauseArcsTwirlFloors = null;
+      if (modernCore) {
+        pauseArcsTwirlFloors = [];
         if (autoTwirl) {
-          built.autoTwirlFloors = modernCore
-            ? computeAutoTwirlArc(built.angleData, built.floorTargetArc)
-            : computeAutoTwirl(built.angleData, 90, 179.5);
-        }
-      }
-    }
-
-    // Pause 时长要按“本块真实行进拍数”扣减，因此需要最终 Twirl 落在哪些 floor。
-    // 自动模式直接复用 built.autoTwirlFloors；手动模式与 buildTwirl 的落点一致（beat + 1）。
-    var pauseArcsTwirlFloors = null;
-    if (modernCore) {
-      pauseArcsTwirlFloors = [];
-      if (autoTwirl) {
-        pauseArcsTwirlFloors = built.autoTwirlFloors;
-      } else if (config.twirlMode === "manual") {
-        var twIdxByBeat = {};
-        for (var twi = 0; twi < beats.length; twi++) twIdxByBeat[beats[twi]] = twi;
-        for (var twb in twirlSet) {
-          pauseArcsTwirlFloors.push(built.beatFloor[twIdxByBeat[twb]] + 1);
-        }
-      }
-    }
-
-    // 弧长归正：只在带 Pause 余量的 45° 类入口处整体旋转尾段；内部步长 / 弧长 /
-    // Twirl 不变，入口弧长改由 Pause 精确补偿，总时长不变（关闭时不做任何改动）。
-    var arcNormPause = null;
-    if (modernCore && config.arcNormalize) {
-      var anInfo = planArcNormalize(
-        built.angleData,
-        built.floorTargetArc,
-        pauseArcsTwirlFloors || [],
-      );
-      if (anInfo) {
-        for (var anI = anInfo.entry; anI < built.angleData.length; anI++) {
-          if (arcNormIsAngle(built.angleData[anI])) {
-            built.angleData[anI] = wrap360(built.angleData[anI] + anInfo.delta);
+          pauseArcsTwirlFloors = built.autoTwirlFloors;
+        } else if (config.twirlMode === "manual") {
+          var twIdxByBeat = {};
+          for (var twi = 0; twi < beats.length; twi++) twIdxByBeat[beats[twi]] = twi;
+          for (var twb in twirlSet) {
+            pauseArcsTwirlFloors.push(built.beatFloor[twIdxByBeat[twb]] + 1);
           }
         }
-        arcNormPause = {};
-        arcNormPause[anInfo.entry] = Math.round(anInfo.pause * 1e6) / 1e6;
-        panelLog(
-          "弧长归正: floor=" + anInfo.entry +
-            " 旋转=" + anInfo.delta + "°" +
-            " 弧长=" + (anInfo.oldArc * 180).toFixed(0) + "->" + (anInfo.newArc * 180).toFixed(0) + "°" +
-            " Pause=" + anInfo.pause.toFixed(3) +
-            " 尾段水平/垂直/离轴=" + anInfo.after.horizontal + "/" + anInfo.after.vertical + "/" + anInfo.after.offAxis +
-            "（前 " + anInfo.before.horizontal + "/" + anInfo.before.vertical + "/" + anInfo.before.offAxis + "）",
-        );
       }
-    }
 
-    var actions = buildActions(
-      beats,
-      built.beatFloor,
-      built.mainFloor,
-      multAt,
-      diffTable,
-      built.angleData,
-      modernCore,
-      pauseArcsTwirlFloors,
-      arcNormPause,
-    );
-    actions = actions.concat(
-      buildSetSpeed(beats, built.beatFloor, resolvedBpm, baseBpm, settings, modernCore),
-    );
-    if (autoTwirl) {
-      for (var at = 0; at < built.autoTwirlFloors.length; at++) {
-        actions.push({ floor: built.autoTwirlFloors[at], eventType: "Twirl" });
-        panelLog("Twirl(自动): floor " + built.autoTwirlFloors[at]);
+      // 弧长归正：只在带 Pause 余量的 45° 类入口处整体旋转尾段；内部步长 / 弧长 /
+      // Twirl 不变，入口弧长改由 Pause 精确补偿，总时长不变（关闭时不做任何改动）。
+      var arcNormPause = null;
+      if (modernCore && config.arcNormalize) {
+        var anInfo = planArcNormalize(
+          built.angleData,
+          built.floorTargetArc,
+          pauseArcsTwirlFloors || [],
+        );
+        if (anInfo) {
+          for (var anI = anInfo.entry; anI < built.angleData.length; anI++) {
+            if (arcNormIsAngle(built.angleData[anI])) {
+              built.angleData[anI] = wrap360(built.angleData[anI] + anInfo.delta);
+            }
+          }
+          arcNormPause = {};
+          arcNormPause[anInfo.entry] = Math.round(anInfo.pause * 1e6) / 1e6;
+          panelLog(
+            "弧长归正: floor=" + anInfo.entry +
+              " 旋转=" + anInfo.delta + "°" +
+              " 弧长=" + (anInfo.oldArc * 180).toFixed(0) + "->" + (anInfo.newArc * 180).toFixed(0) + "°" +
+              " Pause=" + anInfo.pause.toFixed(3) +
+              " 尾段水平/垂直/离轴=" + anInfo.after.horizontal + "/" + anInfo.after.vertical + "/" + anInfo.after.offAxis +
+              "（前 " + anInfo.before.horizontal + "/" + anInfo.before.vertical + "/" + anInfo.before.offAxis + "）",
+          );
+        }
       }
-    } else if (config.twirlMode === "manual") {
-      actions = actions.concat(buildTwirl(beats, built.beatFloor, twirlSet));
-    }
-    if (legacyCore && config.legacyDoubleTwirl) {
-      for (var dp = 0; dp < built.dpTwirlFloors.length; dp++) {
-        actions.push({ floor: built.dpTwirlFloors[dp], eventType: "Twirl" });
-        panelLog("Twirl(旧版双押): floor " + built.dpTwirlFloors[dp]);
+
+      actions = buildActions(
+        beats,
+        built.beatFloor,
+        built.mainFloor,
+        multAt,
+        diffTable,
+        built.angleData,
+        modernCore,
+        pauseArcsTwirlFloors,
+        arcNormPause,
+      );
+      actions = actions.concat(
+        buildSetSpeed(beats, built.beatFloor, resolvedBpm, baseBpm, settings, modernCore),
+      );
+      if (autoTwirl) {
+        for (var at = 0; at < built.autoTwirlFloors.length; at++) {
+          actions.push({ floor: built.autoTwirlFloors[at], eventType: "Twirl" });
+          panelLog("Twirl(自动): floor " + built.autoTwirlFloors[at]);
+        }
+      } else if (config.twirlMode === "manual") {
+        actions = actions.concat(buildTwirl(beats, built.beatFloor, twirlSet));
+      }
+      if (legacyCore && config.legacyDoubleTwirl) {
+        for (var dp = 0; dp < built.dpTwirlFloors.length; dp++) {
+          actions.push({ floor: built.dpTwirlFloors[dp], eventType: "Twirl" });
+          panelLog("Twirl(旧版双押): floor " + built.dpTwirlFloors[dp]);
+        }
       }
     }
     // 装饰泳道（含小节线 / 播放头动作）；小节拍数由 barBeats 控制
@@ -2489,7 +2601,7 @@ window.__bdgPluginRegister(function activate(api) {
     var idxByBeat = {};
     for (var bi = 0; bi < beats.length; bi++) idxByBeat[beats[bi]] = bi;
     var warnings = [];
-    if (autoTwirl && Object.keys(twirlSet).length) {
+    if (!timedEngine && autoTwirl && Object.keys(twirlSet).length) {
       warnings.push("自动 Twirl 已开启：手动 Twirl 轨道被忽略");
     }
     if (modernCore && trackCfg.layoutEngine !== "off" && config.twirlMode !== "auto") {
@@ -2501,7 +2613,7 @@ window.__bdgPluginRegister(function activate(api) {
     warnings = warnings.concat(
       checkSmallAngles(beats, counts, built.beatFloor, multiPlan, multAt, diffTable, modernCore),
     );
-    if (modernCore) {
+    if (modernCore && !timedEngine) {
       warnings = warnings.concat(
         checkArcTiming(
           beats,
@@ -2997,7 +3109,7 @@ window.__bdgPluginRegister(function activate(api) {
         if (config.coreModel === "modern") {
           config.legacyDoubleTwirl = false;
           // 新版轨道/排版只有配合自动 Twirl 才正常；保留用户已选的排版引擎。
-          if (config.layoutEngine === "off") config.layoutEngine = "dp";
+          if (config.layoutEngine === "off") config.layoutEngine = "timed";
           config.twirlMode = "auto";
         } else {
           config.layoutEngine = "off";
@@ -3119,7 +3231,8 @@ window.__bdgPluginRegister(function activate(api) {
         layoutEngineSel = selectInput(
           [
             { value: "track", label: "轨道分区排版" },
-            { value: "dp", label: "防重叠排版（DP，默认）" },
+            { value: "dp", label: "防重叠排版（DP）" },
+            { value: "timed", label: "通用排版（整体上行 / 多押斜上，默认）" },
             { value: "off", label: "关闭排版" },
           ],
           config.layoutEngine,
@@ -3133,7 +3246,7 @@ window.__bdgPluginRegister(function activate(api) {
         layoutRow = row(
           "排版引擎",
           layoutEngineSel,
-          "只改每格转角的左右符号（|转角| 不变）。轨道分区：先跑闭环镜像，镜像后仍很密才按主轴展开、按音轨避开坐标；防重叠 DP：束搜索全局择优，尽量贴轴/栅格并减少长程自交，不改善时回退。二者都与自动 Twirl 捆绑。",
+          "只改每格转角的左右符号（|转角| 不变）。轨道分区：先跑闭环镜像，镜像后仍很密才按主轴展开、按音轨避开坐标；防重叠 DP：束搜索全局择优，尽量贴轴/栅格并减少长程自交，不改善时回退。通用排版按工程时间安排多押、弧长和暂停，优先整体上行。",
         );
         scroll.appendChild(layoutRow);
 
