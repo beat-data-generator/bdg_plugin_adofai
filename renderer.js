@@ -272,10 +272,11 @@ window.__bdgPluginRegister(function activate(api) {
       rapidRuns: false,
       // 排版引擎（只改每格转角的左右符号，|转角| 不变）：
       //   track = 0.4.3 轨道分区排版（密度门控 + 按音轨展开）
-      //   dp    = 防重叠 DP（束搜索，全局择优）
+      //   dp    = 防重叠 DP（束搜索，全局择优；新版默认）
+      //   timed = 通用排版（按工程时间轴安排主音、多押折返与 Pause）
       //   off   = 不展开，只做发卡同号 / 闭环镜像
       // 与自动 Twirl 捆绑：排版会改变弧长，必须靠自动 Twirl 把每块拉回目标拍数。
-      layoutEngine: "timed", // "timed" | "track" | "dp" | "off"
+      layoutEngine: "dp", // "timed" | "track" | "dp" | "off"
       arcNormalize: false, // 弧长归正（水平尾段），默认关以保证升级不改谱
       layoutMode: "auto", // "auto" | "right" | "up" | "natural"
       trackLaneGap: 2.5,
@@ -3109,7 +3110,7 @@ window.__bdgPluginRegister(function activate(api) {
         if (config.coreModel === "modern") {
           config.legacyDoubleTwirl = false;
           // 新版轨道/排版只有配合自动 Twirl 才正常；保留用户已选的排版引擎。
-          if (config.layoutEngine === "off") config.layoutEngine = "timed";
+          if (config.layoutEngine === "off") config.layoutEngine = "dp";
           config.twirlMode = "auto";
         } else {
           config.layoutEngine = "off";
@@ -3231,8 +3232,8 @@ window.__bdgPluginRegister(function activate(api) {
         layoutEngineSel = selectInput(
           [
             { value: "track", label: "轨道分区排版" },
-            { value: "dp", label: "防重叠排版（DP）" },
-            { value: "timed", label: "通用排版（整体上行 / 多押斜上，默认）" },
+            { value: "dp", label: "防重叠排版（DP，默认）" },
+            { value: "timed", label: "通用排版（整体上行 / 多押斜上）" },
             { value: "off", label: "关闭排版" },
           ],
           config.layoutEngine,
